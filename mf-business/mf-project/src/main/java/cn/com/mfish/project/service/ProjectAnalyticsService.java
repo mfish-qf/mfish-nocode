@@ -153,9 +153,10 @@ public class ProjectAnalyticsService {
                 if (!end.before(monthStartDt) && !end.after(monthEndDt)) {
                     monthlyDeliveries++;
                 }
-                Integer progress = pmDictService.statusProgress(r.getStatus());
-                boolean done = progress != null && progress >= 100;
-                if (end.before(now) && !done) {
+                // 与前端 StatSummary/isScheduleOverdue 同口径：
+                // "已过研发结束时间仍未交付"——post(待转测/测试中/验收中/已上线) 与
+                // terminal(已取消) 均视为已交付/终止，不算超时；结束日当天到期即预警。
+                if (isScheduleOverdueLikeUi(r, now)) {
                     overdueRequirements++;
                 }
             }
@@ -460,6 +461,27 @@ public class ProjectAnalyticsService {
                     (a, b) -> a.compareTo(b) >= 0 ? a : b);
         }
         reqs.forEach(r -> r.setDevEndDate(maxEndByReq.get(r.getId())));
+    }
+
+    /**
+     * 超时判定——与前端 StatSummary 卡片 / RequirementTable 行高亮的 isScheduleOverdue 完全同口径：
+     * 1) 研发结束日为空不预警；2) 状态处于 post(待转测/测试中/验收中/已上线) 或 terminal(已取消)
+     * 视为已交付/终止不预警；3) 结束日 <= 今天(当天到期即预警)。
+     * 用字典 phase 而非硬编码状态名/进度值，保证前后端随字典配置同步。
+     */
+    private boolean isScheduleOverdueLikeUi(PmRequirement r, Date now) {
+        Date end = r.getDevEndDate();
+        if (end == null) {
+            return false;
+        }
+        String phase = pmDictService.statusPhase(r.getStatus());
+        if (PmDictCodes.PHASE_POST.equals(phase) || PmDictCodes.PHASE_TERMINAL.equals(phase)) {
+            return false;
+        }
+        // 忽略时分秒，按自然日比较：end 的 00:00:00 <= 今天的 00:00:00 即到期(含今天)
+        LocalDate endDate = end.toInstant().atZone(ZoneId.systemDefault()).toLocalDate();
+        LocalDate today = now.toInstant().atZone(ZoneId.systemDefault()).toLocalDate();
+        return !endDate.isAfter(today);
     }
 
     private int progressOf(PmRequirement r) {
