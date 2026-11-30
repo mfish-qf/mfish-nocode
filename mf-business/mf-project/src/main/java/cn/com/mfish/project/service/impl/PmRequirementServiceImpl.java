@@ -404,14 +404,29 @@ public class PmRequirementServiceImpl extends ServiceImpl<PmRequirementMapper, P
                 default -> personnelNullWrapper.set(PmRequirement::getOwnerIds, null);
             }
         }
+        // 单条编辑解绑转测节点：前端把 testNodeId 显式置空串(选"未绑定")。此时版本未变，
+        // syncIterationInfo 不会清节点；而 testNodeName/testNodeDate 前端可能传空串或 null，
+        // updateById 的 NOT_NULL 策略会跳过 null，导致 testNodeDate 残留在库里、列表仍显示旧节点。
+        // 与 batchBindTestNode 解绑分支同口径：用 UpdateWrapper 显式 SET NULL 四个节点字段。
+        boolean testNodeCleared = !versionCleared && isEmptySent(requirement.getTestNodeId())
+                && !StringUtils.isEmpty(exist.getTestNodeId());
         boolean success;
-        if (versionCleared) {
+        if (versionCleared || testNodeCleared) {
             // 清空版本时转测时间/发版时间为日期字段，updateById 默认 NOT_NULL 策略会忽略 null，
-            // 须通过 UpdateWrapper 显式 SET NULL 落库
+            // 须通过 UpdateWrapper 显式 SET NULL 落库；仅解绑节点时同理清四个节点字段。
             LambdaUpdateWrapper<PmRequirement> clearWrapper = personnelNullWrapper != null ? personnelNullWrapper
                     : new LambdaUpdateWrapper<PmRequirement>().eq(PmRequirement::getId, requirement.getId());
             clearWrapper.set(PmRequirement::getTestNodeDate, null)
                     .set(PmRequirement::getReleaseTime, null);
+            if (testNodeCleared) {
+                clearWrapper.set(PmRequirement::getTestNodeId, null)
+                        .set(PmRequirement::getTestNodeName, null)
+                        .set(PmRequirement::getTestPhase, null);
+                // 空串节点字段不应写回实体(否则与 wrapper 的 SET NULL 冲突)
+                requirement.setTestNodeId(null);
+                requirement.setTestNodeName(null);
+                requirement.setTestNodeDate(null);
+            }
             success = update(requirement, clearWrapper);
         } else if (personnelNullWrapper != null) {
             success = update(requirement, personnelNullWrapper);
@@ -618,16 +633,34 @@ public class PmRequirementServiceImpl extends ServiceImpl<PmRequirementMapper, P
         }
         List<PmRequirement> targets = list(new LambdaQueryWrapper<PmRequirement>().in(PmRequirement::getId, ids));
         Date now = new Date();
+        String operator = safeGetCurrentUser();
         for (PmRequirement req : targets) {
-            PmRequirement update = new PmRequirement();
-            update.setId(req.getId());
-            update.setIterationId(iteration == null ? "" : iteration.getId());
-            if (iteration != null && iteration.getReleaseDate() != null) {
-                update.setReleaseTime(iteration.getReleaseDate());
+            if (iteration == null) {
+                // 移除版本归属：与单条 edit 的 syncIterationInfo 同口径，显式清掉发版时间/转测节点
+                // 绑定四个字段。MyBatis-Plus updateById 默认 NOT_NULL 会跳过 null，必须用
+                // UpdateWrapper SET NULL，否则 testNodeDate 残留，列表仍显示旧节点。
+                // 注意：month 是 @TableField(exist=false) 派生字段(由 iteration_id 派生)，不能写进 set。
+                update(new LambdaUpdateWrapper<PmRequirement>()
+                        .eq(PmRequirement::getId, req.getId())
+                        .set(PmRequirement::getIterationId, "")
+                        .set(PmRequirement::getTestNodeId, null)
+                        .set(PmRequirement::getTestNodeName, null)
+                        .set(PmRequirement::getTestNodeDate, null)
+                        .set(PmRequirement::getTestPhase, null)
+                        .set(PmRequirement::getReleaseTime, null)
+                        .set(PmRequirement::getUpdateBy, operator)
+                        .set(PmRequirement::getUpdateTime, now));
+            } else {
+                PmRequirement update = new PmRequirement();
+                update.setId(req.getId());
+                update.setIterationId(iteration.getId());
+                if (iteration.getReleaseDate() != null) {
+                    update.setReleaseTime(iteration.getReleaseDate());
+                }
+                update.setUpdateBy(operator);
+                update.setUpdateTime(now);
+                updateById(update);
             }
-            update.setUpdateBy(safeGetCurrentUser());
-            update.setUpdateTime(now);
-            updateById(update);
             recordHistory(req, "BATCH", null, null, null, req.getIterationId(),
                     iteration == null ? "" : iteration.getId(),
                     "需求 #" + req.getReqNo() + " 划拨至版本【" + (iteration == null ? "未分配" : iteration.getCode()) + "】");
