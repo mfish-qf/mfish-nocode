@@ -10,6 +10,7 @@ import cn.com.mfish.project.dto.OverdueBreakdownVO;
 import cn.com.mfish.project.dto.DeliveryTrendVO;
 import cn.com.mfish.project.dto.ScheduleQualityVO;
 import cn.com.mfish.project.dto.RequirementStructureVO;
+import cn.com.mfish.project.dto.DelayCauseAnalysisVO;
 import cn.com.mfish.project.dto.ScheduleConfigDTO;
 import cn.com.mfish.project.utils.ScheduleDateUtils;
 import cn.com.mfish.project.entity.PmDevSchedule;
@@ -739,7 +740,9 @@ public class ProjectAnalyticsService {
                         PmRequirement::getLevel2Feature, PmRequirement::getLevel3Feature,
                         PmRequirement::getStatus, PmRequirement::getPriority,
                         PmRequirement::getWorkload, PmRequirement::getDevProgress,
-                        PmRequirement::getTestNodeDate)
+                        PmRequirement::getTestNodeDate,
+                        PmRequirement::getRequestDate, PmRequirement::getReviewDate,
+                        PmRequirement::getChangeDate, PmRequirement::getChangeContent)
                 .eq(PmRequirement::getDelFlag, 0);
         if (!archivedIds.isEmpty()) {
             q.and(w -> w.notIn(PmRequirement::getIterationId, archivedIds)
@@ -875,6 +878,133 @@ public class ProjectAnalyticsService {
         if (inRangeWorkdays == totalWorkdays) return workload; // 整段都在本月，全额
         return workload.multiply(BigDecimal.valueOf(inRangeWorkdays))
                 .divide(BigDecimal.valueOf(totalWorkdays), 4, java.math.RoundingMode.HALF_UP);
+    }
+
+    /** 延期原因文案常量（与 AI skill 文档口径一致） */
+    private static final String CAUSE_LATE_REQUEST = "录入过晚";
+    private static final String CAUSE_STRETCHED = "周期被挤占拉长";
+    private static final String CAUSE_SLOW_REVIEW = "评审延迟";
+    private static final String CAUSE_CHANGED = "需求变更";
+    private static final String CAUSE_PLAN_OVERFLOW = "计划溢出版本周期";
+    private static final String CAUSE_SLOW_EXEC = "执行偏慢";
+
+    /**
+     * 延期原因分析：对逾期需求(与界面超时卡片同口径)按可归因因素分类。
+     * 原因来自真实时间字段，不臆测：录入过晚(录入距结束<=3天)/周期被挤占拉长(跨度>工时或remark标记)/
+     * 评审延迟(评审-录入>=3天)/需求变更(changeDate或changeContent)/计划溢出(结束日>版本截止日)/执行偏慢(兜底)。
+     */
+    public DelayCauseAnalysisVO delayCauseAnalysis() {
+        Set<String> archivedIds = archivedIterationIds();
+        List<PmRequirement> reqs = loadActiveRequirements(archivedIds);
+        fillScheduleEndDate(reqs);
+        Map<String, PmIteration> iterById = iterationMapper.selectList(
+                new LambdaQueryWrapper<PmIteration>()
+                        .select(PmIteration::getId, PmIteration::getCode, PmIteration::getEndDate))
+                .stream().collect(Collectors.toMap(PmIteration::getId, i -> i, (a, b) -> a));
+        // 一次查排期起止日+remark，按 reqId 聚合(取最早开始/最晚结束，remark 拼接是否含"周期拉长")
+        Map<String, Date> startByReq = new HashMap<>();
+        Map<String, Boolean> stretchedByReq = new HashMap<>();
+        for (PmDevSchedule s : devScheduleMapper.selectList(
+                new LambdaQueryWrapper<PmDevSchedule>()
+                        .select(PmDevSchedule::getReqId, PmDevSchedule::getDevStartDate,
+                                PmDevSchedule::getDevEndDate, PmDevSchedule::getRemark))) {
+            if (s.getReqId() == null) continue;
+            if (s.getDevStartDate() != null) {
+                startByReq.merge(s.getReqId(), s.getDevStartDate(), (a, b) -> a.before(b) ? a : b);
+            }
+            if (s.getRemark() != null && s.getRemark().contains("周期拉长")) {
+                stretchedByReq.put(s.getReqId(), true);
+            }
+        }
+        Date now = new Date();
+        LocalDate today = toLocalDate(now);
+        Map<String, Integer> causeCounts = new LinkedHashMap<>();
+        Map<String, Integer> primaryDist = new LinkedHashMap<>();
+        List<DelayCauseAnalysisVO.DelayItem> items = new ArrayList<>();
+        int overdueTotal = 0;
+        long requestWindowSum = 0;
+        int requestWindowCnt = 0;
+        int lateRequestCnt = 0;
+        for (PmRequirement r : reqs) {
+            if (!isScheduleOverdueLikeUi(r, now)) continue;
+            overdueTotal++;
+            LocalDate end = r.getDevEndDate() != null ? toLocalDate(r.getDevEndDate()) : null;
+            LocalDate request = r.getRequestDate() != null ? toLocalDate(r.getRequestDate()) : null;
+            LocalDate review = r.getReviewDate() != null ? toLocalDate(r.getReviewDate()) : null;
+            LocalDate devStart = startByReq.get(r.getId()) != null ? toLocalDate(startByReq.get(r.getId())) : null;
+
+            List<String> causes = new ArrayList<>();
+            // 1) 录入过晚：无录入日期，或录入到研发结束 <=3 天
+            int requestWindow = -1;
+            if (end != null && request != null) {
+                requestWindow = (int) java.time.temporal.ChronoUnit.DAYS.between(request, end);
+                requestWindowSum += requestWindow;
+                requestWindowCnt++;
+            }
+            boolean lateRequest = request == null || requestWindow <= 3;
+            if (lateRequest) { causes.add(CAUSE_LATE_REQUEST); lateRequestCnt++; }
+            // 2) 周期被挤占拉长：remark 标记，或跨度天数 > 工时
+            int spanDays = (devStart != null && end != null)
+                    ? (int) java.time.temporal.ChronoUnit.DAYS.between(devStart, end) + 1 : 0;
+            BigDecimal wl = r.getWorkload();
+            boolean stretched = Boolean.TRUE.equals(stretchedByReq.get(r.getId()))
+                    || (wl != null && spanDays > wl.intValue());
+            if (stretched) causes.add(CAUSE_STRETCHED);
+            // 3) 评审延迟：评审日 - 录入日 >= 3 天
+            if (review != null && request != null
+                    && java.time.temporal.ChronoUnit.DAYS.between(request, review) >= 3) {
+                causes.add(CAUSE_SLOW_REVIEW);
+            }
+            // 4) 需求变更：changeDate 非空 或 changeContent 有实质内容(排除"暂无变更")
+            String cc = r.getChangeContent();
+            boolean changed = r.getChangeDate() != null
+                    || (cc != null && !cc.isBlank() && !cc.contains("暂无变更"));
+            if (changed) causes.add(CAUSE_CHANGED);
+            // 5) 计划溢出：结束日 > 版本截止日
+            PmIteration it = r.getIterationId() != null ? iterById.get(r.getIterationId()) : null;
+            boolean planOverflow = end != null && it != null && it.getEndDate() != null
+                    && end.isAfter(toLocalDate(it.getEndDate()));
+            if (planOverflow) causes.add(CAUSE_PLAN_OVERFLOW);
+            // 6) 兜底：执行偏慢
+            if (causes.isEmpty()) causes.add(CAUSE_SLOW_EXEC);
+
+            // 主因优先级：录入过晚 > 周期挤占 > 计划溢出 > 评审延迟 > 需求变更 > 执行偏慢
+            String primary = pickPrimary(causes);
+            causes.forEach(c -> causeCounts.merge(c, 1, Integer::sum));
+            primaryDist.merge(primary, 1, Integer::sum);
+            int overdueDays = end != null ? (int) java.time.temporal.ChronoUnit.DAYS.between(end, today) : 0;
+            String ver = it != null ? it.getCode() : "未纳入版本";
+            String verFinal = ver;
+            items.add(new DelayCauseAnalysisVO.DelayItem()
+                    .setReqNo(r.getReqNo()).setFeaturePath(featurePath(r)).setVersionCode(verFinal)
+                    .setStatus(r.getStatus()).setRequestDate(fmtDate(r.getRequestDate()))
+                    .setReviewDate(fmtDate(r.getReviewDate()))
+                    .setDevStartDate(fmtDate(startByReq.get(r.getId()))).setDevEndDate(fmtDate(r.getDevEndDate()))
+                    .setWorkload(wl).setRequestToEndDays(Math.max(0, requestWindow)).setSpanDays(spanDays)
+                    .setCauses(String.join(",", causes)).setPrimaryCause(primary)
+                    .setOverdueDays(Math.max(0, overdueDays)));
+        }
+        // 按录入窗口从短到长(录入越晚越靠前)排序，便于 AI 先讲主因
+        List<DelayCauseAnalysisVO.DelayItem> top = items.stream()
+                .sorted((a, b) -> Integer.compare(a.getRequestToEndDays(), b.getRequestToEndDays()))
+                .limit(40).collect(Collectors.toList());
+        return new DelayCauseAnalysisVO()
+                .setGeneratedAt(nowText()).setOverdueTotal(overdueTotal)
+                .setCauseCounts(causeCounts).setPrimaryCauseDistribution(primaryDist)
+                .setAvgRequestToEndDays(requestWindowCnt == 0 ? 0
+                        : Math.round(requestWindowSum * 100.0 / requestWindowCnt) / 100.0)
+                .setLateRequestRate(overdueTotal == 0 ? 0
+                        : Math.round(lateRequestCnt * 10000.0 / overdueTotal) / 100.0)
+                .setItems(top);
+    }
+
+    /** 按优先级从命中原因中选主因 */
+    private String pickPrimary(List<String> causes) {
+        for (String c : new String[]{CAUSE_LATE_REQUEST, CAUSE_STRETCHED, CAUSE_PLAN_OVERFLOW,
+                CAUSE_SLOW_REVIEW, CAUSE_CHANGED, CAUSE_SLOW_EXEC}) {
+            if (causes.contains(c)) return c;
+        }
+        return causes.isEmpty() ? CAUSE_SLOW_EXEC : causes.get(0);
     }
 
     /** 2. 版本健康度看板 */

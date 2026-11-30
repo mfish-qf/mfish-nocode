@@ -238,6 +238,7 @@ description: 项目管理全域操作指南：需求查询/新建/编辑/状态�
 | 人员负载/人效/转派建议 | `analytics.workloadByPerson`（**按需传 month=yyyy-MM 做月度分析**，或 startDate/endDate 自定义区间；见下方月度口径） | `persons[]`（name/workload/taskCount/frontendWorkload/backendWorkload/loadLevel）、`workloadByRole`、`avgWorkload`；`loadLevel` = overloaded(>人均1.3倍)/idle(<人均0.5倍)/normal |
 | 版本进度/风险/健康度 | `analytics.iterationHealth` | `iterations[]`（code/name/completionRate/overdueCount/testNodeCount/daysToNearestMilestone/healthLevel）；healthLevel = done/risk/warning/healthy |
 | 逾期/风险分析/卡点定位 | `analytics.overdueBreakdown` | `scheduleOverdueCount`/`planOverdueCount`/`testNodeOverdueCount`/`anyOverdueCount`、`overdueByIteration`、`overdueByStatus`、`topOverdue[]`（按超时天数降序） |
+| **延期原因分析**（为什么延期） | `analytics.delayCauseAnalysis` | `causeCounts`（各原因命中数,同一需求可多因）、`primaryCauseDistribution`（主因分布,之和=overdueTotal）、`avgRequestToEndDays`、`lateRequestRate`、`items[]`（每条的主因/录入窗口/命中的原因） |
 | 交付节奏/吞吐/WIP/周期 | `analytics.deliveryTrend`（可选 weeks，默认8） | `weeklyTrend[]`（每周 delivered/started/workload）、`totalDelivered`、`currentWip`、`avgCycleDays` |
 | 排期质量/并行挤占/钉住 | `analytics.scheduleQuality` | `stretchedCount`/`stretchedRate`（remark含"周期拉长"）、`pinnedCount`/`pinnedRate`、`avgDailyConcurrency`、`persons[]` |
 | 需求范围/模块分布/工时集中 | `analytics.requirementStructure` | `moduleDistribution`/`level1Distribution`/`priorityDistribution`/`workloadByModule`、`topWorkload[]`（工时TOP10） |
@@ -245,6 +246,10 @@ description: 项目管理全域操作指南：需求查询/新建/编辑/状态�
 口径要点：
 - **三类超时互不混用**：`scheduleOverdue`=到/过研发结束日仍未交付（状态 post/terminal 不算）；`planOverdue`=研发结束日 > 归属版本管理周期截止日；`testNodeOverdue`=仍"开发中"且**已过该需求自己绑定的转测节点日**（需求 testNodeDate，不是版本最早节点日）。与界面 `isScheduleOverdue`/`isPlanOverdue`/`isTestNodeOverdue` 同口径。
 - `overdueByIteration` / `overdueByStatus` 是**三类超时任一命中的去重数**，数值与界面"超时需求"卡片一致；AI 生成"逾期版本分布"时直接引用该字段，不要自行改口径或叠加。
+- **★ 延期原因分析（用户问"为什么延期/延期原因/哪些因素影响交付"时用）**：调 `analytics.delayCauseAnalysis`，逾期口径与界面超时卡片一致。六类原因来自真实字段，不臆测：
+  - `录入过晚`=需求录入日距研发结束日≤3天或无录入日（研发窗口被压缩，实测是主因）；`周期被挤占拉长`=排期跨度>工时或remark有"周期拉长"；`评审延迟`=评审日-录入日≥3天；`需求变更`=changeDate或changeContent有实质内容；`计划溢出版本周期`=结束日>版本截止日；`执行偏慢`=以上都不中的兜底。
+  - `causeCounts` 是各原因命中数（同一需求可命中多个，和>总数）；`primaryCauseDistribution` 是**主因分布**（每条只归一个主因，和=overdueTotal），主因优先级：录入过晚>周期挤占>计划溢出>评审延迟>需求变更>执行偏慢。
+  - 生成报告时以 `primaryCauseDistribution` 讲"主因占比"，用 `causeCounts` 补充"多因素并存"；`avgRequestToEndDays`/`lateRequestRate` 说明需求留给研发的窗口，把字段名翻译成中文表述，不要输出英文枚举。
 - **★ 人员负载月度分析（用户问"本月/上月人员负载和工时"时必用）**：调 `analytics.workloadByPerson` 时**必须传 `month=yyyy-MM`**（本月=当前月、上月=当前月减一，用真实日期推算，不要写死）。传了 month 后：
   - 统计范围自动取该月月初~月末（排期区间与该月有交集的明细都算），返回体带 `month`/`startDate`/`endDate`；
   - **跨月任务按工作日比例分摊**：某任务区间跨两个月时，工时不重复计入，而是按"落在该月的工作日数 / 区间总工作日数"分摊（周末/跳过日不算、调休补班算，与排期引擎同日历规则）。例：5人天 10-29~11-25，11月分摊约4.5、10月约0.5，而非两个月各算5；

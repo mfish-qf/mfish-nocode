@@ -14,6 +14,7 @@ import cn.com.mfish.project.dto.OverdueBreakdownVO;
 import cn.com.mfish.project.dto.DeliveryTrendVO;
 import cn.com.mfish.project.dto.ScheduleQualityVO;
 import cn.com.mfish.project.dto.RequirementStructureVO;
+import cn.com.mfish.project.dto.DelayCauseAnalysisVO;
 import cn.com.mfish.project.service.ProjectAnalyticsService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
@@ -153,5 +154,17 @@ public class AnalyticsController {
     @RequiresPermissions("project:requirement:query")
     public Result<RequirementStructureVO> requirementStructure() {
         return Result.ok(analyticsService.requirementStructure(), "需求结构汇总-查询成功!");
+    }
+
+    @Operation(summary = "延期原因分析", description = "对逾期需求按录入过晚/周期挤占拉长/评审延迟/需求变更/计划溢出/执行偏慢分类统计, 含录入窗口/主因分布, 供AI分析延期根因")
+    @DataScopes({
+            @DataScope(table = "pm_requirement", type = DataScopeType.Tenant),
+            @DataScope(table = "pm_iteration", type = DataScopeType.Tenant),
+            @DataScope(table = "pm_dev_schedule", type = DataScopeType.Tenant)
+    })
+    @GetMapping("/delay-cause-analysis")
+    @RequiresPermissions("project:requirement:query")
+    public Result<DelayCauseAnalysisVO> delayCauseAnalysis() {
+        return Result.ok(analyticsService.delayCauseAnalysis(), "延期原因分析-查询成功!");
     }
 }
