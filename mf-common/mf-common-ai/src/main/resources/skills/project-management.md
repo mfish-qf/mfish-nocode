@@ -229,6 +229,33 @@ description: 项目管理全域操作指南：需求查询/新建/编辑/状态�
 > ❌ 错误写法（功能点拼凑，本次优化要消除的正是这种）：`本周主要工作智能体认证校验、智能体列表、导入按钮、MCP工具，当前进度50%（已转测），主要包括控制台·开发中心、控制台·运维监控、控制台·数据看板` —— 直接把一/二/三级功能点短名用顿号串起来，既没归纳"做了什么能力"，"主要包括"也只是主题名去符号罗列，严禁输出。
 - 这两个接口返回紧凑 JSON（约 1–2k token），**专门用于替代多次拉全量列表**，避免触发模型每分钟输入 token 限额。回答"总结本月进度""输出本周周报"时必须先调它们，再用自然语言组织结论，不得编造数据。
 
+### 8.2 更多汇总工具（六类专项报告，同样优先于拉明细自行统计）
+
+以下均为 GET 接口、返回紧凑聚合 JSON，**必须先调工具再下结论，严禁自己拉全量列表算指标**（口径不统一会算错，例如逾期判定必须用工具内置口径）。范围一般为「非归档版本（状态≠已发布）下的需求 + 无归属需求」，与界面"全部版本汇总"一致；**唯独人员负载按月统计是例外**（见下表 month 参数说明）。
+
+| 用户意图 | 工具 | 关键返回字段 |
+|---|---|---|
+| 人员负载/人效/转派建议 | `analytics.workloadByPerson`（**按需传 month=yyyy-MM 做月度分析**，或 startDate/endDate 自定义区间；见下方月度口径） | `persons[]`（name/workload/taskCount/frontendWorkload/backendWorkload/loadLevel）、`workloadByRole`、`avgWorkload`；`loadLevel` = overloaded(>人均1.3倍)/idle(<人均0.5倍)/normal |
+| 版本进度/风险/健康度 | `analytics.iterationHealth` | `iterations[]`（code/name/completionRate/overdueCount/testNodeCount/daysToNearestMilestone/healthLevel）；healthLevel = done/risk/warning/healthy |
+| 逾期/风险分析/卡点定位 | `analytics.overdueBreakdown` | `scheduleOverdueCount`/`planOverdueCount`/`testNodeOverdueCount`/`anyOverdueCount`、`overdueByIteration`、`overdueByStatus`、`topOverdue[]`（按超时天数降序） |
+| 交付节奏/吞吐/WIP/周期 | `analytics.deliveryTrend`（可选 weeks，默认8） | `weeklyTrend[]`（每周 delivered/started/workload）、`totalDelivered`、`currentWip`、`avgCycleDays` |
+| 排期质量/并行挤占/钉住 | `analytics.scheduleQuality` | `stretchedCount`/`stretchedRate`（remark含"周期拉长"）、`pinnedCount`/`pinnedRate`、`avgDailyConcurrency`、`persons[]` |
+| 需求范围/模块分布/工时集中 | `analytics.requirementStructure` | `moduleDistribution`/`level1Distribution`/`priorityDistribution`/`workloadByModule`、`topWorkload[]`（工时TOP10） |
+
+口径要点：
+- **三类超时互不混用**：`scheduleOverdue`=到/过研发结束日仍未交付（状态 post/terminal 不算）；`planOverdue`=研发结束日 > 归属版本管理周期截止日；`testNodeOverdue`=仍"开发中"且**已过该需求自己绑定的转测节点日**（需求 testNodeDate，不是版本最早节点日）。与界面 `isScheduleOverdue`/`isPlanOverdue`/`isTestNodeOverdue` 同口径。
+- `overdueByIteration` / `overdueByStatus` 是**三类超时任一命中的去重数**，数值与界面"超时需求"卡片一致；AI 生成"逾期版本分布"时直接引用该字段，不要自行改口径或叠加。
+- **★ 人员负载月度分析（用户问"本月/上月人员负载和工时"时必用）**：调 `analytics.workloadByPerson` 时**必须传 `month=yyyy-MM`**（本月=当前月、上月=当前月减一，用真实日期推算，不要写死）。传了 month 后：
+  - 统计范围自动取该月月初~月末（排期区间与该月有交集的明细都算），返回体带 `month`/`startDate`/`endDate`；
+  - **跨月任务按工作日比例分摊**：某任务区间跨两个月时，工时不重复计入，而是按"落在该月的工作日数 / 区间总工作日数"分摊（周末/跳过日不算、调休补班算，与排期引擎同日历规则）。例：5人天 10-29~11-25，11月分摊约4.5、10月约0.5，而非两个月各算5；
+  - **纳入该月所有排期，包括归属版本已归档（已发布）的任务**——这些任务当月确实执行了，必须计入，否则人员负载被低估、显得分配不均；
+  - 不传 month 也不传日期时，才是"全量非归档"口径（会排除归档版本）。
+  - 用户问"本月/上月"时**不要**用"当前正在执行的任务"口径作答，必须用 month 月度口径。
+- **负载分级是相对值**：以本次统计人均工时为基准，不是绝对工时阈值；回答时说明"相对人均"。
+- **交付趋势按自然周（周一~周日）分桶**；`avgCycleDays` 为该需求排期跨度（最早开始~最晚结束）的平均天数。
+- **排期质量只看 pm_dev_schedule**：`周期拉长`来自 remark 中的语义标记，不代表需求真延期，只是同日多任务并行分摊产能导致区间被撑长。
+- 生成报告时用自然语言组织结论，禁止把字段名/英文枚举（如 overloaded、risk）直接输出给用户，应转成"过载""风险"等中文表述。
+
 ## 九、前端联动
 
 - 打开页面：`frontend.navigate`（target 为路由/视图）；其它 DOM 交互：`frontend.click` / `frontend.fill` / `frontend.openModal`。

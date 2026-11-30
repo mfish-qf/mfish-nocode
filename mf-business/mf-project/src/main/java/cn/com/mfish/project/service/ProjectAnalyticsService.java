@@ -4,6 +4,14 @@ import cn.com.mfish.project.dict.PmDictCodes;
 import cn.com.mfish.project.dict.PmDictService;
 import cn.com.mfish.project.dto.ProjectProgressVO;
 import cn.com.mfish.project.dto.WeeklyReportVO;
+import cn.com.mfish.project.dto.WorkloadByPersonVO;
+import cn.com.mfish.project.dto.IterationHealthVO;
+import cn.com.mfish.project.dto.OverdueBreakdownVO;
+import cn.com.mfish.project.dto.DeliveryTrendVO;
+import cn.com.mfish.project.dto.ScheduleQualityVO;
+import cn.com.mfish.project.dto.RequirementStructureVO;
+import cn.com.mfish.project.dto.ScheduleConfigDTO;
+import cn.com.mfish.project.utils.ScheduleDateUtils;
 import cn.com.mfish.project.entity.PmDevSchedule;
 import cn.com.mfish.project.entity.PmIteration;
 import cn.com.mfish.project.entity.PmRequirement;
@@ -51,9 +59,16 @@ public class ProjectAnalyticsService {
     @Resource
     private PmDevScheduleMapper devScheduleMapper;
     @Resource
+    private cn.com.mfish.project.mapper.PmIterationTestNodeMapper iterationTestNodeMapper;
+    @Resource
+    private PmScheduleConfigService scheduleConfigService;
+    @Resource
     private PmDictService pmDictService;
 
     private static final DateTimeFormatter DATE_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd");
+
+    /** 归档标记：版本状态为"已发布"即视为已归档（与 PmRequirementServiceImpl 同口径） */
+    private static final String ARCHIVED_STATUS = "已发布";
 
     /** 单版本「本周完成/本周推进」功能点短名上限，控制返回体 token */
     private static final int MAX_WEEK_FEATURES = 20;
@@ -350,8 +365,8 @@ public class ProjectAnalyticsService {
                     .setRequirementDone(done)
                     .setTransferredToTest(transferred)
                     .setCompletionRate(rate)
-                    .setStartDate(it.getStartDate() != null ? DATE_FMT.format(it.getStartDate().toInstant().atZone(zone).toLocalDate()) : null)
-                    .setEndDate(it.getEndDate() != null ? DATE_FMT.format(it.getEndDate().toInstant().atZone(zone).toLocalDate()) : null)
+                    .setStartDate(fmtDate(it.getStartDate()))
+                    .setEndDate(fmtDate(it.getEndDate()))
                     .setWeekFeatures(weekFeatures)
                     .setWeekCompletedFeatures(new ArrayList<>(weekCompleted))
                     .setWeekOngoingFeatures(new ArrayList<>(weekOngoing))
@@ -479,8 +494,8 @@ public class ProjectAnalyticsService {
             return false;
         }
         // 忽略时分秒，按自然日比较：end 的 00:00:00 <= 今天的 00:00:00 即到期(含今天)
-        LocalDate endDate = end.toInstant().atZone(ZoneId.systemDefault()).toLocalDate();
-        LocalDate today = now.toInstant().atZone(ZoneId.systemDefault()).toLocalDate();
+        LocalDate endDate = toLocalDate(end);
+        LocalDate today = toLocalDate(now);
         return !endDate.isAfter(today);
     }
 
@@ -690,6 +705,503 @@ public class ProjectAnalyticsService {
             return null;
         }
         return s;
+    }
+
+    // =====================================================================
+    // 以下为扩展汇总工具（供 AI 出人员负载 / 版本健康度 / 逾期明细 / 交付趋势 /
+    // 排期质量 / 需求结构 六类报告）。统一口径：
+    //  - 需求范围 = 非归档版本下的需求（与界面"全部版本汇总"一致），无归属需求也纳入；
+    //  - 排期结束日由 fillScheduleEndDate 回填（需求表已无 dev_end_date 列）；
+    //  - 状态阶段/完成度一律走 pmDictService，不硬编码进度值；
+    //  - 全部走投影查询 + Java 聚合，不返回明细大字段。
+    // =====================================================================
+
+    /** 非归档版本ID集合；无归档版本时返回空集（调用方据此不做 NOT IN 过滤） */
+    private Set<String> archivedIterationIds() {
+        List<PmIteration> archived = iterationMapper.selectList(
+                new LambdaQueryWrapper<PmIteration>()
+                        .select(PmIteration::getId)
+                        .eq(PmIteration::getStatus, ARCHIVED_STATUS)
+                        .eq(PmIteration::getDelFlag, 0));
+        return archived.stream().map(PmIteration::getId)
+                .filter(Objects::nonNull).collect(Collectors.toSet());
+    }
+
+    /**
+     * 加载"活跃范围"需求（非归档版本 + 无归属），投影只取聚合所需列。
+     */
+    private List<PmRequirement> loadActiveRequirements(Set<String> archivedIds) {
+        LambdaQueryWrapper<PmRequirement> q = new LambdaQueryWrapper<PmRequirement>()
+                // 注意：devStartDate/devEndDate 是 @TableField(exist=false) 的关联聚合传输字段，
+                // 不能写进 LambdaQueryWrapper.select (无 lambda 列缓存会报错)；结束日由 fillScheduleEndDate 回填。
+                .select(PmRequirement::getId, PmRequirement::getReqNo, PmRequirement::getIterationId,
+                        PmRequirement::getModule, PmRequirement::getLevel1Feature,
+                        PmRequirement::getLevel2Feature, PmRequirement::getLevel3Feature,
+                        PmRequirement::getStatus, PmRequirement::getPriority,
+                        PmRequirement::getWorkload, PmRequirement::getDevProgress,
+                        PmRequirement::getTestNodeDate)
+                .eq(PmRequirement::getDelFlag, 0);
+        if (!archivedIds.isEmpty()) {
+            q.and(w -> w.notIn(PmRequirement::getIterationId, archivedIds)
+                    .or().isNull(PmRequirement::getIterationId)
+                    .or().eq(PmRequirement::getIterationId, ""));
+        }
+        return requirementMapper.selectList(q);
+    }
+
+    /**
+     * Date -> LocalDate。注意：java.sql.Date 重写了 toInstant() 会抛 UnsupportedOperationException，
+     * 而 MyBatis 映射/parseDateStart 都可能产出 java.sql.Date，故统一走 getTime() 转 java.util.Date，
+     * 全服务禁止直接 d.toInstant()。
+     */
+    private LocalDate toLocalDate(Date d) {
+        return new java.util.Date(d.getTime()).toInstant().atZone(ZoneId.systemDefault()).toLocalDate();
+    }
+
+    private String fmtDate(Date d) {
+        return d == null ? null : toLocalDate(d).format(DATE_FMT);
+    }
+
+    /** 1. 人员工时与负载：按人员聚合排期明细，识别过载/空闲 */
+    public WorkloadByPersonVO workloadByPerson(String month, String startDate, String endDate) {
+        // 按月统计：日期范围取该月月初~月末；否则用传入的 startDate/endDate
+        String rangeStart = startDate;
+        String rangeEnd = endDate;
+        if (month != null && !month.isBlank()) {
+            YearMonth ym = parseMonth(month);
+            rangeStart = ym.atDay(1).format(DATE_FMT);
+            rangeEnd = ym.atEndOfMonth().format(DATE_FMT);
+        }
+        Date start = parseDateStart(rangeStart);
+        Date end = parseDateEnd(rangeEnd);
+        LambdaQueryWrapper<PmDevSchedule> q = new LambdaQueryWrapper<PmDevSchedule>()
+                .select(PmDevSchedule::getPersonName, PmDevSchedule::getPersonId,
+                        PmDevSchedule::getDevRole, PmDevSchedule::getWorkload,
+                        PmDevSchedule::getReqId, PmDevSchedule::getDevStartDate, PmDevSchedule::getDevEndDate)
+                .isNotNull(PmDevSchedule::getPersonName);
+        if (start != null) q.ge(PmDevSchedule::getDevEndDate, start);
+        if (end != null) q.le(PmDevSchedule::getDevStartDate, end);
+        List<PmDevSchedule> rows = devScheduleMapper.selectList(q);
+
+        // 归档版本过滤：仅"非月度"统计时排除。按月看真实负载时，本月执行的任务即使归属版本
+        // 已归档也必须算进来，否则会把已归档的本月工作抹掉，导致人员负载被低估、显得分配不均。
+        if (month == null || month.isBlank()) {
+            Set<String> archivedIds = archivedIterationIds();
+            Set<String> archivedReqIds = archivedIds.isEmpty() ? Set.of()
+                    : requirementMapper.selectList(new LambdaQueryWrapper<PmRequirement>()
+                            .select(PmRequirement::getId).in(PmRequirement::getIterationId, archivedIds))
+                            .stream().map(PmRequirement::getId).collect(Collectors.toSet());
+            rows = rows.stream().filter(r -> r.getReqId() == null || !archivedReqIds.contains(r.getReqId()))
+                    .collect(Collectors.toList());
+        }
+
+        Map<String, WorkloadByPersonVO.PersonLoad> byPerson = new LinkedHashMap<>();
+        Map<String, BigDecimal> byRole = new LinkedHashMap<>();
+        BigDecimal total = BigDecimal.ZERO;
+        // 按月统计时，跨月任务按"落在统计区间内的工作日 / 区间内总工作日"分摊工时，
+        // 避免整条工时被同时算进首尾两个月（重复计算）。
+        boolean prorate = month != null && !month.isBlank();
+        ScheduleConfigDTO config = prorate ? scheduleConfigService.getConfigData() : null;
+        for (PmDevSchedule r : rows) {
+            String name = r.getPersonName().trim();
+            if (name.isEmpty()) continue;
+            BigDecimal w = r.getWorkload() == null ? BigDecimal.ZERO : r.getWorkload();
+            if (prorate && w.compareTo(BigDecimal.ZERO) > 0) {
+                w = prorateWorkload(r, w, start, end, config);
+            }
+            WorkloadByPersonVO.PersonLoad pl = byPerson.computeIfAbsent(name, k ->
+                    new WorkloadByPersonVO.PersonLoad().setName(k).setWorkload(BigDecimal.ZERO)
+                            .setFrontendWorkload(BigDecimal.ZERO).setBackendWorkload(BigDecimal.ZERO));
+            pl.setWorkload(pl.getWorkload().add(w));
+            pl.setTaskCount(pl.getTaskCount() + 1);
+            if ("frontend".equals(r.getDevRole())) {
+                pl.setFrontendWorkload(pl.getFrontendWorkload().add(w));
+                byRole.merge("前端", w, BigDecimal::add);
+            } else if ("backend".equals(r.getDevRole())) {
+                pl.setBackendWorkload(pl.getBackendWorkload().add(w));
+                byRole.merge("后端", w, BigDecimal::add);
+            } else {
+                byRole.merge("测试", w, BigDecimal::add);
+            }
+            total = total.add(w);
+        }
+        // 负载分级：以人均工时为基准，>1.3倍=overloaded，<0.5倍=idle
+        BigDecimal avg = byPerson.isEmpty() ? BigDecimal.ZERO
+                : total.divide(BigDecimal.valueOf(byPerson.size()), 2, java.math.RoundingMode.HALF_UP);
+        final BigDecimal avgRef = avg;
+        List<WorkloadByPersonVO.PersonLoad> persons = byPerson.values().stream()
+                .sorted((a, b) -> b.getWorkload().compareTo(a.getWorkload()))
+                .peek(p -> {
+                    BigDecimal hi = avgRef.multiply(new BigDecimal("1.3"));
+                    BigDecimal lo = avgRef.multiply(new BigDecimal("0.5"));
+                    p.setLoadLevel(p.getWorkload().compareTo(hi) > 0 ? "overloaded"
+                            : p.getWorkload().compareTo(lo) < 0 ? "idle" : "normal");
+                })
+                .collect(Collectors.toList());
+        return new WorkloadByPersonVO()
+                .setMonth(month == null || month.isBlank() ? null : month)
+                .setStartDate(rangeStart).setEndDate(rangeEnd).setGeneratedAt(nowText())
+                .setPersonCount(persons.size()).setTotalWorkload(total).setAvgWorkload(avg)
+                .setWorkloadByRole(byRole).setPersons(persons);
+    }
+
+    /**
+     * 跨月任务工时分摊：按排期区间内的工作日逐日统计，落在统计区间[start,end]内的工作日数
+     * 占区间内总工作日数的比例，乘以整条工时。非工作日(周末/跳过日/节假日)不计入分母，
+     * 调休补班日计入——与排期引擎 ScheduleDateUtils 同一套日历规则。
+     * 例：#2379 5人天 10-29~11-25(28天含周末)，按工作日比例分摊到10月/11月。
+     */
+    private BigDecimal prorateWorkload(PmDevSchedule r, BigDecimal workload,
+                                       Date start, Date end, ScheduleConfigDTO config) {
+        if (r.getDevStartDate() == null || r.getDevEndDate() == null || start == null || end == null) {
+            return workload;
+        }
+        LocalDate from = toLocalDate(r.getDevStartDate());
+        LocalDate to = toLocalDate(r.getDevEndDate());
+        LocalDate rangeFrom = toLocalDate(start);
+        // end 是 parseDateEnd(月末+1天)，这里按"<= 月末"处理，即 rangeTo = end - 1 天
+        LocalDate rangeTo = toLocalDate(end).minusDays(1);
+        int totalWorkdays = 0;
+        int inRangeWorkdays = 0;
+        for (LocalDate d = from; !d.isAfter(to); d = d.plusDays(1)) {
+            if (ScheduleDateUtils.isDateSkipped(d, config)) continue;
+            totalWorkdays++;
+            if (!d.isBefore(rangeFrom) && !d.isAfter(rangeTo)) inRangeWorkdays++;
+        }
+        if (totalWorkdays == 0 || inRangeWorkdays == 0) {
+            // 区间内无工作日(极端：整段都是节假日)，不摊给本月；但若完全没工作日可取原值兜底
+            return totalWorkdays == 0 ? workload : BigDecimal.ZERO;
+        }
+        if (inRangeWorkdays == totalWorkdays) return workload; // 整段都在本月，全额
+        return workload.multiply(BigDecimal.valueOf(inRangeWorkdays))
+                .divide(BigDecimal.valueOf(totalWorkdays), 4, java.math.RoundingMode.HALF_UP);
+    }
+
+    /** 2. 版本健康度看板 */
+    public IterationHealthVO iterationHealth() {
+        Set<String> archivedIds = archivedIterationIds();
+        List<PmIteration> iterations = iterationMapper.selectList(
+                new LambdaQueryWrapper<PmIteration>()
+                        .eq(PmIteration::getDelFlag, 0)
+                        .orderByAsc(PmIteration::getStartDate));
+        List<PmRequirement> reqs = loadActiveRequirements(archivedIds);
+        fillScheduleEndDate(reqs);
+        Map<String, List<PmRequirement>> byIter = reqs.stream()
+                .filter(r -> r.getIterationId() != null)
+                .collect(Collectors.groupingBy(PmRequirement::getIterationId));
+        // 版本ID -> 转测节点数（一次查询）
+        List<cn.com.mfish.project.entity.PmIterationTestNode> nodes =
+                iterationTestNodeMapper.selectList(new LambdaQueryWrapper<cn.com.mfish.project.entity.PmIterationTestNode>());
+        Map<String, Integer> nodeCountByIter = nodes.stream()
+                .filter(n -> n.getIterationId() != null)
+                .collect(Collectors.groupingBy(cn.com.mfish.project.entity.PmIterationTestNode::getIterationId,
+                        Collectors.summingInt(n -> 1)));
+        Date now = new Date();
+        List<IterationHealthVO.IterationHealth> list = new ArrayList<>();
+        for (PmIteration it : iterations) {
+            if (ARCHIVED_STATUS.equals(it.getStatus())) continue;
+            List<PmRequirement> ir = byIter.getOrDefault(it.getId(), List.of());
+            int total = ir.size();
+            int done = (int) ir.stream().filter(r -> progressOf(r) >= 100).count();
+            int overdue = (int) ir.stream().filter(r -> isScheduleOverdueLikeUi(r, now)).count();
+            double rate = total == 0 ? 0 : Math.round(done * 10000.0 / total) / 100.0;
+            Integer daysMilestone = daysToNearestMilestone(it, now);
+            String level;
+            if (total > 0 && done == total) level = "done";
+            else if (overdue > 0 || (daysMilestone != null && daysMilestone < 0)) level = "risk";
+            else if (daysMilestone != null && daysMilestone <= 7) level = "warning";
+            else level = "healthy";
+            list.add(new IterationHealthVO.IterationHealth()
+                    .setId(it.getId()).setCode(it.getCode()).setName(it.getName()).setStatus(it.getStatus())
+                    .setStartDate(fmtDate(it.getStartDate())).setEndDate(fmtDate(it.getEndDate()))
+                    .setReleaseDate(fmtDate(it.getReleaseDate()))
+                    .setRequirementTotal(total).setRequirementDone(done).setCompletionRate(rate)
+                    .setOverdueCount(overdue)
+                    .setTestNodeCount(nodeCountByIter.getOrDefault(it.getId(), 0))
+                    .setDaysToNearestMilestone(daysMilestone).setHealthLevel(level));
+        }
+        return new IterationHealthVO().setGeneratedAt(nowText()).setIterationCount(list.size())
+                .setIterations(list);
+    }
+
+    /** 3. 逾期与风险明细：三类超时口径与前端统一，按版本/状态分组 */
+    public OverdueBreakdownVO overdueBreakdown() {
+        Set<String> archivedIds = archivedIterationIds();
+        List<PmRequirement> reqs = loadActiveRequirements(archivedIds);
+        fillScheduleEndDate(reqs);
+        // 版本ID -> code / 截止日
+        Map<String, PmIteration> iterById = iterationMapper.selectList(
+                new LambdaQueryWrapper<PmIteration>()
+                        .select(PmIteration::getId, PmIteration::getCode, PmIteration::getEndDate,
+                                PmIteration::getDelFlag))
+                .stream().collect(Collectors.toMap(PmIteration::getId, i -> i, (a, b) -> a));
+        Date now = new Date();
+        Map<String, Integer> byIter = new LinkedHashMap<>();
+        Map<String, Integer> byStatus = new LinkedHashMap<>();
+        List<OverdueBreakdownVO.OverdueItem> items = new ArrayList<>();
+        int scheduleCnt = 0, planCnt = 0, testNodeCnt = 0, anyCnt = 0;
+        for (PmRequirement r : reqs) {
+            boolean sOver = isScheduleOverdueLikeUi(r, now);
+            boolean pOver = isPlanOverdueLikeUi(r, iterById);
+            boolean tOver = isTestNodeOverdueLikeUi(r, now);
+            if (!sOver && !pOver && !tOver) continue;
+            anyCnt++;
+            if (sOver) scheduleCnt++;
+            if (pOver) planCnt++;
+            if (tOver) testNodeCnt++;
+            String status = r.getStatus() == null ? "未知" : r.getStatus();
+            String ver = r.getIterationId() != null && iterById.containsKey(r.getIterationId())
+                    ? iterById.get(r.getIterationId()).getCode() : "未纳入版本";
+            byStatus.merge(status, 1, Integer::sum);
+            byIter.merge(ver, 1, Integer::sum);
+            StringBuilder types = new StringBuilder();
+            if (sOver) types.append("研发结束日超期,");
+            if (pOver) types.append("排计划超期,");
+            if (tOver) types.append("转测超期,");
+            int days = 0;
+            if (r.getDevEndDate() != null) {
+                days = (int) java.time.temporal.ChronoUnit.DAYS.between(
+                        toLocalDate(r.getDevEndDate()), toLocalDate(now));
+            }
+            items.add(new OverdueBreakdownVO.OverdueItem()
+                    .setReqNo(r.getReqNo()).setFeaturePath(featurePath(r)).setVersionCode(ver)
+                    .setStatus(status).setDevEndDate(fmtDate(r.getDevEndDate()))
+                    .setOverdueTypes(types.toString().replaceAll(",$", ""))
+                    .setOverdueDays(Math.max(0, days)));
+        }
+        List<OverdueBreakdownVO.OverdueItem> top = items.stream()
+                .sorted((a, b) -> Integer.compare(b.getOverdueDays(), a.getOverdueDays()))
+                .limit(30).collect(Collectors.toList());
+        return new OverdueBreakdownVO()
+                .setGeneratedAt(nowText()).setTotalRequirements(reqs.size())
+                .setScheduleOverdueCount(scheduleCnt).setPlanOverdueCount(planCnt)
+                .setTestNodeOverdueCount(testNodeCnt).setAnyOverdueCount(anyCnt)
+                .setOverdueByIteration(byIter).setOverdueByStatus(byStatus).setTopOverdue(top);
+    }
+
+    /** 排计划超期：研发结束日 > 归属版本管理周期截止日 */
+    private boolean isPlanOverdueLikeUi(PmRequirement r, Map<String, PmIteration> iterById) {
+        if (r.getDevEndDate() == null || r.getIterationId() == null) return false;
+        PmIteration it = iterById.get(r.getIterationId());
+        if (it == null || it.getEndDate() == null) return false;
+        return r.getDevEndDate().after(it.getEndDate());
+    }
+
+    /**
+     * 转测超期——与前端 isTestNodeOverdue 同口径：仅"开发中"命中，且需求【自己绑定的转测节点日】
+     * (pm_requirement.test_node_date，来自 testNodeId) <= 今天。禁止用"版本最早转测节点"代替——
+     * 那会把所有开发中需求都误判为转测超期（如 v1.3.9 误报 20 个，实际 17 个）。
+     */
+    private boolean isTestNodeOverdueLikeUi(PmRequirement r, Date now) {
+        if (!"开发中".equals(r.getStatus())) return false;
+        Date node = r.getTestNodeDate();
+        if (node == null) return false;
+        LocalDate nodeDate = toLocalDate(node);
+        LocalDate today = toLocalDate(now);
+        return !nodeDate.isAfter(today);
+    }
+
+    /** 4. 交付趋势与吞吐：按周分桶交付/开工/工时，计算 WIP 与平均周期 */
+    public DeliveryTrendVO deliveryTrend(int weeks) {
+        if (weeks <= 0) weeks = 8;
+        Set<String> archivedIds = archivedIterationIds();
+        List<PmRequirement> reqs = loadActiveRequirements(archivedIds);
+        fillScheduleEndDate(reqs);
+        List<PmDevSchedule> schedules = devScheduleMapper.selectList(
+                new LambdaQueryWrapper<PmDevSchedule>()
+                        .select(PmDevSchedule::getReqId, PmDevSchedule::getWorkload,
+                                PmDevSchedule::getDevStartDate, PmDevSchedule::getDevEndDate));
+        LocalDate today = LocalDate.now();
+        LocalDate thisMonday = today.with(java.time.DayOfWeek.MONDAY);
+        LocalDate start = thisMonday.minusWeeks(weeks - 1);
+        List<DeliveryTrendVO.WeekTrend> trend = new ArrayList<>();
+        int delivered = 0;
+        double cycleSum = 0;
+        int cycleCnt = 0;
+        for (int i = 0; i < weeks; i++) {
+            LocalDate ws = start.plusWeeks(i);
+            LocalDate we = ws.plusDays(6);
+            final LocalDate fws = ws, fwe = we;
+            int weekDelivered = (int) reqs.stream()
+                    .filter(r -> r.getDevEndDate() != null)
+                    .filter(r -> {
+                        LocalDate e = toLocalDate(r.getDevEndDate());
+                        return !e.isBefore(fws) && !e.isAfter(fwe) && progressOf(r) >= 100;
+                    }).count();
+            int weekStarted = (int) schedules.stream()
+                    .filter(s -> s.getDevStartDate() != null)
+                    .filter(s -> {
+                        LocalDate d = toLocalDate(s.getDevStartDate());
+                        return !d.isBefore(fws) && !d.isAfter(fwe);
+                    }).count();
+            double weekWorkload = schedules.stream()
+                    .filter(s -> s.getDevStartDate() != null)
+                    .filter(s -> {
+                        LocalDate d = toLocalDate(s.getDevStartDate());
+                        return !d.isBefore(fws) && !d.isAfter(fwe);
+                    })
+                    .mapToDouble(s -> s.getWorkload() == null ? 0 : s.getWorkload().doubleValue()).sum();
+            delivered += weekDelivered;
+            trend.add(new DeliveryTrendVO.WeekTrend()
+                    .setWeekStart(ws.toString()).setWeekEnd(we.toString())
+                    .setDelivered(weekDelivered).setStarted(weekStarted)
+                    .setWorkload(Math.round(weekWorkload * 100) / 100.0));
+        }
+        // 平均周期：按需求聚合排期跨度（最早开始~最晚结束）
+        Map<String, List<PmDevSchedule>> byReq = schedules.stream()
+                .filter(s -> s.getReqId() != null).collect(Collectors.groupingBy(PmDevSchedule::getReqId));
+        for (List<PmDevSchedule> ss : byReq.values()) {
+            java.util.Optional<Date> min = ss.stream().map(PmDevSchedule::getDevStartDate)
+                    .filter(Objects::nonNull).min(Date::compareTo);
+            java.util.Optional<Date> max = ss.stream().map(PmDevSchedule::getDevEndDate)
+                    .filter(Objects::nonNull).max(Date::compareTo);
+            if (min.isPresent() && max.isPresent()) {
+                cycleSum += java.time.temporal.ChronoUnit.DAYS.between(
+                        toLocalDate(min.get()), toLocalDate(max.get())) + 1;
+                cycleCnt++;
+            }
+        }
+        int wip = (int) reqs.stream().filter(r -> {
+            String phase = pmDictService.statusPhase(r.getStatus());
+            return PmDictCodes.PHASE_PRE.equals(phase) || PmDictCodes.PHASE_DEV.equals(phase)
+                    || "待转测".equals(r.getStatus());
+        }).count();
+        return new DeliveryTrendVO()
+                .setStartDate(start.toString()).setEndDate(thisMonday.plusDays(6).toString())
+                .setGeneratedAt(nowText()).setWeekCount(weeks).setTotalDelivered(delivered)
+                .setCurrentWip(wip)
+                .setAvgCycleDays(cycleCnt == 0 ? 0 : Math.round(cycleSum / cycleCnt * 100) / 100.0)
+                .setWeeklyTrend(trend);
+    }
+
+    /** 5. 排期质量诊断：周期拉长率 / 钉住率 / 并行度 */
+    public ScheduleQualityVO scheduleQuality() {
+        Set<String> archivedIds = archivedIterationIds();
+        Set<String> archivedReqIds = archivedIds.isEmpty() ? Set.of()
+                : requirementMapper.selectList(new LambdaQueryWrapper<PmRequirement>()
+                        .select(PmRequirement::getId).in(PmRequirement::getIterationId, archivedIds))
+                        .stream().map(PmRequirement::getId).collect(Collectors.toSet());
+        List<PmDevSchedule> rows = devScheduleMapper.selectList(
+                new LambdaQueryWrapper<PmDevSchedule>()
+                        .select(PmDevSchedule::getReqId, PmDevSchedule::getPersonName,
+                                PmDevSchedule::getDevRole, PmDevSchedule::getWorkload,
+                                PmDevSchedule::getIsPinned, PmDevSchedule::getRemark,
+                                PmDevSchedule::getDevStartDate, PmDevSchedule::getDevEndDate))
+                .stream().filter(r -> r.getReqId() == null || !archivedReqIds.contains(r.getReqId()))
+                .collect(Collectors.toList());
+        Map<String, ScheduleQualityVO.PersonQuality> byPerson = new LinkedHashMap<>();
+        int stretched = 0, pinned = 0;
+        BigDecimal total = BigDecimal.ZERO;
+        Set<String> personDays = new HashSet<>();
+        for (PmDevSchedule r : rows) {
+            String name = r.getPersonName() == null || r.getPersonName().isBlank() ? "未分配" : r.getPersonName().trim();
+            BigDecimal w = r.getWorkload() == null ? BigDecimal.ZERO : r.getWorkload();
+            boolean isStretched = r.getRemark() != null && r.getRemark().contains("周期拉长");
+            boolean isPinned = Boolean.TRUE.equals(r.getIsPinned());
+            if (isStretched) stretched++;
+            if (isPinned) pinned++;
+            total = total.add(w);
+            ScheduleQualityVO.PersonQuality pq = byPerson.computeIfAbsent(name, k ->
+                    new ScheduleQualityVO.PersonQuality().setName(k).setWorkload(BigDecimal.ZERO));
+            pq.setTaskCount(pq.getTaskCount() + 1);
+            pq.setWorkload(pq.getWorkload().add(w));
+            if (isStretched) pq.setStretchedCount(pq.getStretchedCount() + 1);
+            if (isPinned) pq.setPinnedCount(pq.getPinnedCount() + 1);
+            if (r.getDevStartDate() != null) {
+                personDays.add(name + "|" + fmtDate(r.getDevStartDate()));
+            }
+        }
+        int totalRows = rows.size();
+        List<ScheduleQualityVO.PersonQuality> persons = byPerson.values().stream()
+                .sorted((a, b) -> Integer.compare(b.getStretchedCount(), a.getStretchedCount()))
+                .collect(Collectors.toList());
+        double dailyConcurrency = personDays.isEmpty() ? 0
+                : Math.round((double) totalRows / personDays.size() * 100) / 100.0;
+        return new ScheduleQualityVO()
+                .setGeneratedAt(nowText()).setTotalSchedules(totalRows)
+                .setStretchedCount(stretched)
+                .setStretchedRate(totalRows == 0 ? 0 : Math.round(stretched * 10000.0 / totalRows) / 100.0)
+                .setPinnedCount(pinned)
+                .setPinnedRate(totalRows == 0 ? 0 : Math.round(pinned * 10000.0 / totalRows) / 100.0)
+                .setTotalWorkload(total).setAvgDailyConcurrency(dailyConcurrency)
+                .setPersons(persons);
+    }
+
+    /** 6. 需求结构与范围：模块/功能层级/优先级分布 + 工时集中度 */
+    public RequirementStructureVO requirementStructure() {
+        Set<String> archivedIds = archivedIterationIds();
+        List<PmRequirement> reqs = loadActiveRequirements(archivedIds);
+        Map<String, Integer> moduleDist = new LinkedHashMap<>();
+        Map<String, Integer> level1Dist = new LinkedHashMap<>();
+        Map<String, Integer> priorityDist = new LinkedHashMap<>();
+        Map<String, BigDecimal> workloadByModule = new LinkedHashMap<>();
+        BigDecimal total = BigDecimal.ZERO;
+        List<RequirementStructureVO.TopRequirement> tops = new ArrayList<>();
+        for (PmRequirement r : reqs) {
+            String module = cleanFeatureSegment(r.getModule());
+            String l1 = cleanFeatureSegment(r.getLevel1Feature());
+            String priority = r.getPriority() == null || r.getPriority().isBlank() ? "未设" : r.getPriority();
+            moduleDist.merge(module == null ? "未分类" : module, 1, Integer::sum);
+            level1Dist.merge(l1 == null ? "未分类" : l1, 1, Integer::sum);
+            priorityDist.merge(priority, 1, Integer::sum);
+            BigDecimal w = r.getWorkload() == null ? BigDecimal.ZERO : r.getWorkload();
+            total = total.add(w);
+            workloadByModule.merge(module == null ? "未分类" : module, w, BigDecimal::add);
+            tops.add(new RequirementStructureVO.TopRequirement()
+                    .setReqNo(r.getReqNo()).setFeaturePath(featurePath(r))
+                    .setModule(module).setWorkload(w).setStatus(r.getStatus()));
+        }
+        List<RequirementStructureVO.TopRequirement> top10 = tops.stream()
+                .sorted((a, b) -> b.getWorkload().compareTo(a.getWorkload()))
+                .limit(10).collect(Collectors.toList());
+        return new RequirementStructureVO()
+                .setGeneratedAt(nowText()).setTotalRequirements(reqs.size()).setTotalWorkload(total)
+                .setModuleDistribution(moduleDist).setLevel1Distribution(level1Dist)
+                .setPriorityDistribution(priorityDist).setWorkloadByModule(workloadByModule)
+                .setTopWorkload(top10);
+    }
+
+    private Date parseDateStart(String s) {
+        if (s == null || s.isBlank()) return null;
+        try {
+            return java.sql.Date.valueOf(LocalDate.parse(s.trim(), DATE_FMT));
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private Date parseDateEnd(String s) {
+        if (s == null || s.isBlank()) return null;
+        try {
+            return java.sql.Date.valueOf(LocalDate.parse(s.trim(), DATE_FMT).plusDays(1));
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private String nowText() {
+        return java.time.LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
+    }
+
+    /** 距离最近里程碑（转测节点/发版日）的天数；已过为负数，无里程碑返回 null */
+    private Integer daysToNearestMilestone(PmIteration it, Date now) {
+        LocalDate today = toLocalDate(now);
+        List<LocalDate> candidates = new ArrayList<>();
+        List<cn.com.mfish.project.entity.PmIterationTestNode> nodes =
+                iterationTestNodeMapper.selectList(new LambdaQueryWrapper<cn.com.mfish.project.entity.PmIterationTestNode>()
+                        .select(cn.com.mfish.project.entity.PmIterationTestNode::getNodeDate)
+                        .eq(cn.com.mfish.project.entity.PmIterationTestNode::getIterationId, it.getId())
+                        .eq(cn.com.mfish.project.entity.PmIterationTestNode::getDelFlag, 0));
+        for (cn.com.mfish.project.entity.PmIterationTestNode n : nodes) {
+            if (n.getNodeDate() != null) {
+                candidates.add(toLocalDate(n.getNodeDate()));
+            }
+        }
+        if (it.getReleaseDate() != null) {
+            candidates.add(toLocalDate(it.getReleaseDate()));
+        }
+        return candidates.stream().min(java.util.Comparator.comparingInt(d -> (int) Math.abs(java.time.temporal.ChronoUnit.DAYS.between(today, d))))
+                .map(d -> (int) java.time.temporal.ChronoUnit.DAYS.between(today, d)).orElse(null);
     }
 
     private YearMonth parseMonth(String month) {
