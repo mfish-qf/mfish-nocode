@@ -13,6 +13,9 @@ import cn.com.mfish.project.mapper.PmIterationTestNodeMapper;
 import cn.com.mfish.project.mapper.PmRequirementMapper;
 import cn.com.mfish.project.service.PmIterationService;
 import cn.com.mfish.project.utils.ScheduleDateUtils;
+import com.alibaba.fastjson2.JSON;
+import com.alibaba.fastjson2.JSONArray;
+import com.alibaba.fastjson2.JSONObject;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.spring.service.impl.ServiceImpl;
@@ -26,6 +29,7 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 
 /**
@@ -202,6 +206,60 @@ public class PmIterationServiceImpl extends ServiceImpl<PmIterationMapper, PmIte
             return Result.ok(true, "转测节点已删除!");
         }
         return Result.fail(false, "错误:删除转测节点失败!");
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public Result<PmIteration> addAttachment(String iterationId, String fileKey, String name, long size, String type) {
+        if (StringUtils.isEmpty(iterationId) || StringUtils.isEmpty(fileKey)) {
+            throw new MyRuntimeException("错误:迭代ID或文件标识不能为空!");
+        }
+        PmIteration exist = getById(iterationId);
+        if (exist == null || !Objects.equals(AuthInfoUtils.getCurrentTenantId(), exist.getTenantId())) {
+            throw new MyRuntimeException("错误:迭代不存在!");
+        }
+
+        JSONArray attachments = new JSONArray();
+        if (StringUtils.isNotEmpty(exist.getAttachments())) {
+            try {
+                Object parsed = JSON.parse(exist.getAttachments());
+                if (parsed instanceof JSONArray) {
+                    attachments = (JSONArray) parsed;
+                }
+            } catch (Exception e) {
+                // 历史脏数据不应阻断新附件绑定，按空数组重建即可
+                log.warn("迭代 {} 的附件 JSON 解析失败，将按空附件列表重建", iterationId, e);
+                attachments = new JSONArray();
+            }
+        }
+
+        boolean duplicated = false;
+        for (Object item : attachments) {
+            if (item instanceof JSONObject && fileKey.equals(((JSONObject) item).getString("fileKey"))) {
+                duplicated = true;
+                break;
+            }
+        }
+        if (!duplicated) {
+            JSONObject attachment = new JSONObject();
+            attachment.put("fileKey", fileKey);
+            attachment.put("name", StringUtils.isEmpty(name) ? "文件" : name);
+            attachment.put("size", size);
+            attachment.put("type", type == null ? "" : type);
+            attachments.add(attachment);
+        }
+
+        boolean updated = update(new LambdaUpdateWrapper<PmIteration>()
+                .eq(PmIteration::getId, iterationId)
+                .set(PmIteration::getAttachments, attachments.toJSONString())
+                .set(PmIteration::getUpdateBy, safeGetCurrentUser())
+                .set(PmIteration::getUpdateTime, new Date()));
+        if (!updated) {
+            return Result.fail("错误:绑定版本附件失败!");
+        }
+        PmIteration saved = getById(iterationId);
+        fillIterationDetails(saved);
+        return Result.ok(saved, "文件已绑定版本附件!");
     }
 
     @Override

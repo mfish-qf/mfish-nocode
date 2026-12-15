@@ -98,6 +98,23 @@ public class IterationController {
     }
 
     /**
+     * 需求文档插入文件时，把文件元信息追加到所属版本的附件列表。
+     * 权限按“需求文档编辑”口径开放，避免产品经理有文档编辑权却无版本编辑权时无法绑定附件。
+     */
+    @Log(title = "迭代版本-绑定文档文件", operateType = OperateType.UPDATE)
+    @Operation(summary = "迭代版本-绑定文档文件到版本附件")
+    @DataScope(table = "pm_iteration", type = DataScopeType.Tenant)
+    @PostMapping("/attachment")
+    @RequiresPermissions("project:requirement:update")
+    public Result<PmIteration> addAttachment(@RequestParam String iterationId,
+                                             @RequestParam String fileKey,
+                                             @RequestParam String name,
+                                             @RequestParam(defaultValue = "0") long size,
+                                             @RequestParam(defaultValue = "") String type) {
+        return iterationService.addAttachment(iterationId, fileKey, name, size, type);
+    }
+
+    /**
      * 删除迭代版本
      */
     @Log(title = "迭代版本-删除", operateType = OperateType.DELETE)
