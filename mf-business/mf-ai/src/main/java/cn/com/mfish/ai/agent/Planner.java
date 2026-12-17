@@ -235,6 +235,10 @@ public class Planner {
                    只有确实需要查询/操作平台数据（如查用户、建需求、走审批、跳转页面）时才写 serviceIds。
                    【注意】"帮我输出本周周报""生成周报""总结本月项目进度"等周报/汇总类请求必须调工具取数，
                    不属于闲聊，严禁返回空步骤数组。
+                11. 【MCP 工具】服务列表中示例动作以 mcp. 开头的（如 mcp.xxx.yyy）是外部 MCP 工具服务，
+                    serviceId 为列表中冒号前的名称（如 mf-project-requirement-structure）。
+                    当用户明确点名某个 mcp.xxx.yyy 工具、或需求正好属于该 MCP 服务的能力范围时，
+                    必须把对应 MCP 服务的 serviceId 写入该步 serviceIds，不能只写主业务服务而漏掉它。
 
                 # 示例
                 用户："查询系统中的菜单和角色信息，并整理成报告"

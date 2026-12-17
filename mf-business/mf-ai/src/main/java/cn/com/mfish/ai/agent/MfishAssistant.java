@@ -71,6 +71,7 @@ public class MfishAssistant extends BaseAssistant {
                   用于触发前端 UI 交互。当 skill 指南中包含前端操作步骤时，必须实际调用这些工具。
                 - sys./oauth./nocode. 开头的工具：各业务服务的 Feign 接口（如 sys.queryById 查询、oauth.add 新增）
                 - codeBuildController_ 开头的工具：代码生成器 HTTP 接口（如 codeBuildController_add 新增代码构建配置）
+                - mcp. 开头的工具：外部 MCP 协议工具（如 mcp.xxx.yyy），按工具描述直接调用，无需拼接参数格式以外的内容
 
                 在执行用户请求时，请遵循以下规则：
                 1. 先分析需求：理解用户想做什么，判断属于哪个领域（代码生成？工作流？权限？请假？）
@@ -102,7 +103,7 @@ public class MfishAssistant extends BaseAssistant {
                    严禁根据常识、训练数据或 skill 示例猜测路由地址（如 /screen、/user、/demo 等）。
                    frontend.navigate 的 target 参数必须来自 menu.queryRoutePaths 的返回结果。
                 8. 精确选择工具：仔细阅读工具名和描述，不要把"代码生成"工具和"自助API"工具混淆。
-                   工具名前缀代表所属服务：sys=系统服务、oauth=认证服务、nocode=低代码服务、skill=技能包、frontend=前端操作
+                   工具名前缀代表所属服务：sys=系统服务、oauth=认证服务、nocode=低代码服务、skill=技能包、frontend=前端操作、mcp=外部MCP工具
                 9. 工具结果反馈：所有工具调用完成后，将最终结果用通俗易懂的方式告诉用户
                 """;
     }

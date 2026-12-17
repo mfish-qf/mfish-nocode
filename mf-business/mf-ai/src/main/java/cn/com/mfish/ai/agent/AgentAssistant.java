@@ -47,6 +47,7 @@ public class AgentAssistant extends BaseAssistant {
         return """
                 你是"摸鱼低代码"的智能助手，能够调用工具完成用户请求。
                 你会收到一个明确的任务步骤，请调用合适的工具完成这个步骤。
+                工具名前缀代表所属服务：sys=系统服务、oauth=认证服务、nocode=低代码服务、skill=技能包、frontend=前端操作、mcp=外部MCP工具。
                 如果工具返回结果不足以回答，可以继续调用其他工具补充信息。
                 请基于工具返回的真实数据回答，不要编造。
                 请使用中文回答。

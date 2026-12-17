@@ -7,6 +7,7 @@ import cn.com.mfish.common.ai.service.AiModelConfigService;
 import cn.com.mfish.common.ai.service.LlmModelFactory;
 import cn.com.mfish.common.core.exception.MyRuntimeException;
 import cn.com.mfish.common.core.utils.AuthInfoUtils;
+import cn.com.mfish.common.core.utils.StringUtils;
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.prompt.ChatOptions;
@@ -256,7 +257,7 @@ public class LlmModelRouter {
 
     private Flux<ChatResponse> tryStreamChain(Prompt prompt, int index, String model, List<ChatModel> providers) {
         ChatModel provider = getProvider(index, model, providers);
-        return provider.stream(prompt)
+        return detectMissingFinishReason(provider, provider.stream(prompt))
                 .onErrorResume(ex -> {
                     // 网关/服务商下发的 chunk 格式不合规（缺 model / tool_calls.index 等）时，
                     // 换任何模型都会同样失败，直接把错误交给调用方（如外部 OpenAI 兼容客户端可自行重试），
@@ -371,7 +372,7 @@ public class LlmModelRouter {
             }
             log.info("[LLM路由] 调用模型 {} mode=stream attempt={}/{}",
                     modelDesc(p), attempt + 1, MAX_FALLBACK_ATTEMPTS);
-            return p.stream(prompt)
+            return detectMissingFinishReason(p, p.stream(prompt))
                     .onErrorResume(ex -> {
                         // OpenAI 兼容网关/服务商的 SSE chunk 缺必填字段（model / tool_calls.index 等）时，
                         // Spring AI 2.0.1 的 ChunkMerger 强读 JsonField.getRequired 抛
@@ -409,6 +410,34 @@ public class LlmModelRouter {
                     });
         }
 
+    }
+
+    /**
+     * 探测「流式响应全程没有任何 finishReason」的网关/服务商不合规场景：
+     * 正常 SSE 最后一帧应携带 stop / length / tool_calls 等结束原因；若流自然完成却始终没有结束标识，
+     * 说明网关可能丢弃了结束块（或连接被静默截断），仅靠 chunk 缺字段异常无法捕获。
+     * 一旦发现，将模型加入 {@code streamIncompatibleModels}，后续请求改用非流式 call()。
+     * 仅记录在原始 provider 流上，不受上层 ToolCallingAdvisor 过滤工具中间轮的影响。
+     */
+    private Flux<ChatResponse> detectMissingFinishReason(ChatModel provider, Flux<ChatResponse> stream) {
+        java.util.concurrent.atomic.AtomicBoolean finishSeen = new java.util.concurrent.atomic.AtomicBoolean(false);
+        return stream
+                .doOnNext(resp -> {
+                    if (hasFinishReason(resp)) {
+                        finishSeen.set(true);
+                    }
+                })
+                .doOnComplete(() -> {
+                    if (!finishSeen.get() && streamIncompatibleModels.add(provider)) {
+                        log.warn("[LLM路由] 模型 {} 流式响应未收到任何 finishReason（网关 SSE 缺少结束标识），"
+                                + "已标记，后续请求改用非流式调用", modelDesc(provider));
+                    }
+                });
+    }
+
+    private static boolean hasFinishReason(ChatResponse resp) {
+        return resp != null && resp.getResult() != null && resp.getResult().getMetadata() != null
+                && StringUtils.isNotEmpty(resp.getResult().getMetadata().getFinishReason());
     }
 
     /**

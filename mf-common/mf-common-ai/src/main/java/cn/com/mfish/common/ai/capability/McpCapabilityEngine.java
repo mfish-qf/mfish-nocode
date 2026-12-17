@@ -12,6 +12,7 @@ import io.modelcontextprotocol.json.McpJsonDefaults;
 import io.modelcontextprotocol.json.McpJsonMapper;
 import io.modelcontextprotocol.spec.McpClientTransport;
 import io.modelcontextprotocol.spec.McpSchema;
+import io.modelcontextprotocol.spec.ProtocolVersions;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.NonNull;
 import org.springframework.ai.chat.model.ToolContext;
@@ -94,6 +95,21 @@ public class McpCapabilityEngine implements CapabilitySubEngine {
      * Streamable HTTP 传输类型标识（MCP 2025-03-26 规范，推荐用于新服务器）
      */
     private static final String TRANSPORT_STREAMABLE = "streamable";
+
+    /**
+     * Streamable HTTP 客户端声明支持的协议版本（顺序即协商优先级，最后一个为最新版本）。
+     * <p>
+     * Spring AI 2.0.2 / MCP SDK 2.1.0 默认把 2025-11-25 作为最新版本，
+     * 会在 initialize 的 {@code MCP-Protocol-Version} 请求头和请求体中发送该版本；
+     * 部分服务端只支持 2024-11-05 / 2025-03-26 / 2025-06-18，会直接返回
+     * 400 unsupported MCP protocol version。这里显式排除 2025-11-25，最高使用 2025-06-18。
+     * </p>
+     */
+    private static final List<String> STREAMABLE_PROTOCOL_VERSIONS = List.of(
+            ProtocolVersions.MCP_2024_11_05,
+            ProtocolVersions.MCP_2025_03_26,
+            ProtocolVersions.MCP_2025_06_18
+    );
 
     /**
      * MCP 动作名前缀
@@ -471,7 +487,8 @@ public class McpCapabilityEngine implements CapabilitySubEngine {
             webClientBuilder.defaultHeader("Authorization", "Bearer " + config.getAuthToken());
         }
 
-        WebClientStreamableHttpTransport.Builder transportBuilder = WebClientStreamableHttpTransport.builder(webClientBuilder);
+        WebClientStreamableHttpTransport.Builder transportBuilder = WebClientStreamableHttpTransport.builder(webClientBuilder)
+                .supportedProtocolVersions(STREAMABLE_PROTOCOL_VERSIONS);
         if (StringUtils.isNotEmpty(config.getSseEndpoint())) {
             transportBuilder.endpoint(config.getSseEndpoint());
         }

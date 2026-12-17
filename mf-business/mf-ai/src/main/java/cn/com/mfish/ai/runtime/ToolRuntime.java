@@ -73,13 +73,21 @@ public class ToolRuntime {
      *
      * <p>旧实现先 {@code getExtendedServiceIds()} 把所有非 mf-* 扩展服务（全部 skill-* / MCP / frontend）
      * 注入，再叠加所有 guide 的 requires，等于每个垂直助手都加载全平台工具（实测 290 个）。
-     * 现只保留：主服务 + frontend + requires 命中主服务的 guide（及其依赖），
-     * 既保证该业务域能读到操作指南、能完成前端联动，又不引入无关服务。</p>
+     * 现只保留：主服务 + frontend + requires 命中主服务的 guide（及其依赖）+ 与主服务同域的 MCP 服务，
+     * 既保证该业务域能读到操作指南、能完成前端联动、能调用该域专属 MCP 工具，又不引入无关服务。</p>
      */
     public Set<String> resolveAssistantServiceIds(String mainServiceId) {
         Set<String> serviceIds = new LinkedHashSet<>();
         if (mainServiceId != null && !mainServiceId.isEmpty()) {
             serviceIds.add(mainServiceId);
+            // 注入与主服务同域的 MCP 工具服务：MCP server 名以 <主服务>- 开头
+            // （如 mf-project-requirement-structure 归属 mf-project），
+            // 让垂直助手也能看到并调用该业务域的 MCP 工具
+            for (String mcpServiceId : collectMcpServiceIds()) {
+                if (mcpServiceId.equals(mainServiceId) || mcpServiceId.startsWith(mainServiceId + "-")) {
+                    serviceIds.add(mcpServiceId);
+                }
+            }
         }
         serviceIds.add(FrontendActionTool.FRONTEND_SERVICE_ID);
         SkillCapabilityEngine skillEngine = skillCapabilityEngineProvider.getIfAvailable();
@@ -354,5 +362,29 @@ public class ToolRuntime {
             log.warn("[ToolRuntime] collect skill serviceIds failed", e);
         }
         return skillServiceIds;
+    }
+
+    /**
+     * 收集所有已注册的 MCP 工具服务 serviceId（即 MCP 服务器名）
+     * <p>
+     * MCP 工具 serviceId 没有统一前缀（如 everything、mf-project-requirement-structure），
+     * 无法按前缀识别，因此从能力引擎的 MCP 动作反查真实 serviceId。
+     * </p>
+     */
+    private Set<String> collectMcpServiceIds() {
+        Set<String> mcpServiceIds = new LinkedHashSet<>();
+        try {
+            List<ActionDefinition> actions = capabilityEngine.getAvailableActions(EngineType.MCP);
+            if (actions != null) {
+                for (ActionDefinition action : actions) {
+                    if (action.getServiceId() != null && !action.getServiceId().isEmpty()) {
+                        mcpServiceIds.add(action.getServiceId());
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.warn("[ToolRuntime] collect MCP serviceIds failed", e);
+        }
+        return mcpServiceIds;
     }
 }
