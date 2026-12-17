@@ -331,6 +331,7 @@ public abstract class BaseAssistant implements IClientAssistant, ToolCapable {
         final String messageId = aiRequest.getId();
         // 清理上次请求可能残留的前端操作指令和 emitter
         toolRuntime.resetFrontendActions(sessionId);
+        toolRuntime.clearToolImages(sessionId);
 
         // 使用 Flux.create + emitter 回调实现 FRONTEND_ACTION 分通道下发：
         // - navigate/click/fill/openModal：实时下发（工具调用时立即通过 emitter 发射）
@@ -386,6 +387,15 @@ public abstract class BaseAssistant implements IClientAssistant, ToolCapable {
                                 }
                                 // 主流完成：注销 emitter
                                 toolRuntime.unregisterFrontendEmitter(sessionId);
+                                // 补发工具返回的内联图片（base64 markdown），前端 markdown-it 直接渲染为 <img>
+                                List<String> toolImages = toolRuntime.drainToolImages(sessionId);
+                                for (String imageMarkdown : toolImages) {
+                                    log.info("[BaseAssistant] 补发工具内联图片 sessionId={} len={}",
+                                            sessionId, imageMarkdown.length());
+                                    sink.next(new ChatResponseVo()
+                                            .setId(messageId)
+                                            .setContent("\n\n" + imageMarkdown + "\n"));
+                                }
                                 // 下发延迟的 refresh 操作（文本之后、STOP 之前）
                                 List<cn.com.mfish.common.ai.entity.FrontendAction> deferredActions =
                                         toolRuntime.drainFrontendActions(sessionId);
@@ -406,6 +416,7 @@ public abstract class BaseAssistant implements IClientAssistant, ToolCapable {
                 .doFinally(signal -> {
                     toolRuntime.unregisterFrontendEmitter(sessionId);
                     toolRuntime.clearFrontendActions(sessionId);
+                    toolRuntime.clearToolImages(sessionId);
                     log.info("[BaseAssistant] 请求结束 sessionId={} signal={}", sessionId, signal);
                 });
     }

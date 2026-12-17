@@ -67,6 +67,7 @@ public class Executor {
         eventBus.emit(EventType.STEP_STARTED, stepIndex, step.getDescription());
         // 清理上一步可能残留的前端操作指令和 emitter
         toolRuntime.resetFrontendActions(sessionId);
+        toolRuntime.clearToolImages(sessionId);
 
         // 注册 emitter：工具调用时通过 EventBus 实时下发 FRONTEND_ACTION 事件
         // 使 navigate/refresh 等操作在 LLM 调用工具时立即下发，与 token 流按实际执行顺序交织
@@ -104,17 +105,29 @@ public class Executor {
                 // 一半被掐断，而步骤仍被标成 [完成]，正是"回复不完整"的根因。
                 .then(Mono.fromSupplier(resultBuilder::toString))
                 .map(result -> {
+                    // 补发工具返回的内联图片（base64 markdown），追加到步骤结果与 token 流
+                    List<String> toolImages = toolRuntime.drainToolImages(sessionId);
+                    String finalResult = result;
+                    if (!toolImages.isEmpty()) {
+                        StringBuilder imageMd = new StringBuilder();
+                        for (String md : toolImages) {
+                            imageMd.append("\n\n").append(md);
+                        }
+                        finalResult = result + imageMd;
+                        eventBus.emit(EventType.TOKEN_STREAM, stepIndex, imageMd.toString());
+                        log.info("[Executor] 步骤{} 补发工具内联图片 count={}", stepIndex, toolImages.size());
+                    }
                     if (!stopReceived.get()) {
                         // 未收到 STOP 即结束 = 上游流被中途关闭，留日志便于继续定位代理/网关侧断流
                         log.warn("[Executor] 步骤{} 流式响应未收到 STOP 即结束, 已收集 {} 字符, 结果可能被上游截断",
-                                stepIndex, result.length());
+                                stepIndex, finalResult.length());
                     }
-                    step.setStatus("COMPLETED").setResult(result);
-                    String summary = result.length() > 200 ? result.substring(0, 200) + "..." : result;
+                    step.setStatus("COMPLETED").setResult(finalResult);
+                    String summary = finalResult.length() > 200 ? finalResult.substring(0, 200) + "..." : finalResult;
                     eventBus.emit(EventType.STEP_COMPLETED, stepIndex, summary);
                     // 下发延迟的 refresh 操作（文本之后）
                     emitDeferredFrontendActions(eventBus, stepIndex, sessionId);
-                    return result;
+                    return finalResult;
                 })
                 .onErrorResume(ex -> {
                     log.error("[Executor] 步骤{}执行失败", stepIndex, ex);
@@ -127,6 +140,7 @@ public class Executor {
                     // 注销 emitter，防止内存泄漏
                     toolRuntime.unregisterFrontendEmitter(sessionId);
                     toolRuntime.clearFrontendActions(sessionId);
+                    toolRuntime.clearToolImages(sessionId);
                 });
     }
 

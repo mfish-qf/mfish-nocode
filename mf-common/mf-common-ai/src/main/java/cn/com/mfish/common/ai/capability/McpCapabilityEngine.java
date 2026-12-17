@@ -1,6 +1,8 @@
 package cn.com.mfish.common.ai.capability;
 
 import cn.com.mfish.common.ai.engine.ApiToolEngine;
+import cn.com.mfish.common.ai.frontend.FrontendActionHolder;
+import cn.com.mfish.common.ai.frontend.ToolImageHolder;
 import cn.com.mfish.common.core.utils.StringUtils;
 import com.alibaba.fastjson2.JSON;
 import com.alibaba.fastjson2.TypeReference;
@@ -31,6 +33,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * MCP 能力引擎
@@ -654,7 +658,9 @@ public class McpCapabilityEngine implements CapabilitySubEngine {
                 }
                 McpSchema.CallToolRequest request = new McpSchema.CallToolRequest(originalToolName, params);
                 McpSchema.CallToolResult result = client.callTool(request);
-                return extractTextContent(result);
+                String text = extractTextContent(result);
+                // 工具返回的内嵌 base64 图片（如验证码）：从文本中剥离并暂存，待文本流结束后补发给前端展示
+                return captureInlineImages(text, originalToolName, extractSessionId(context));
             } catch (Exception e) {
                 log.error("[McpToolCallback] MCP 工具调用失败 tool={} input={}", originalToolName, toolInput, e);
                 return "MCP 工具调用失败: " + e.getMessage();
@@ -679,5 +685,78 @@ public class McpCapabilityEngine implements CapabilitySubEngine {
             }
             return sb.toString().trim();
         }
+    }
+
+    /**
+     * 内联图片匹配：优先匹配显式 data URI，其次按魔数前缀识别裸 base64
+     * （JPEG {@code /9j/}、PNG {@code iVBORw0KGgo}、GIF {@code R0lGOD}、WEBP {@code UklGR}）。
+     */
+    private static final Pattern INLINE_IMAGE_PATTERN = Pattern.compile(
+            "(data:image/(?:png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=]+)"
+                    + "|(/9j/[A-Za-z0-9+/=]{80,}"
+                    + "|iVBORw0KGgo[A-Za-z0-9+/=]{80,}"
+                    + "|R0lGOD[A-Za-z0-9+/=]{80,}"
+                    + "|UklGR[A-Za-z0-9+/=]{80,})");
+
+    private static final String IMAGE_PLACEHOLDER = "[图片已由系统自动展示给用户，无需在回复中重复输出]";
+
+    /**
+     * 从工具返回文本中提取 base64 图片：
+     * <ul>
+     *   <li>图片按 {@code ![工具图片](data:image/...;base64,...)} 暂存到 {@link ToolImageHolder}，请求结束时补发前端；</li>
+     *   <li>返回给 LLM 的文本中图片 base64 替换为占位说明，避免大段 base64 占用上下文或被 LLM 截断丢失。</li>
+     * </ul>
+     */
+    private static String captureInlineImages(String text, String toolName, String sessionId) {
+        if (text == null || text.isEmpty() || (!text.contains("base64") && text.indexOf("/9j/") < 0
+                && text.indexOf("iVBORw0KGgo") < 0 && text.indexOf("R0lGOD") < 0 && text.indexOf("UklGR") < 0)) {
+            return text;
+        }
+        Matcher matcher = INLINE_IMAGE_PATTERN.matcher(text);
+        StringBuilder sb = new StringBuilder();
+        int count = 0;
+        while (matcher.find()) {
+            String dataUri;
+            String raw = matcher.group(1);
+            if (raw != null) {
+                dataUri = raw;
+            } else {
+                dataUri = toDataUri(matcher.group(2));
+            }
+            if (sessionId != null && !sessionId.isEmpty()) {
+                ToolImageHolder.addImage(sessionId, "![工具图片](" + dataUri + ")");
+                count++;
+            }
+            matcher.appendReplacement(sb, Matcher.quoteReplacement(IMAGE_PLACEHOLDER));
+        }
+        matcher.appendTail(sb);
+        if (count > 0) {
+            log.info("[McpToolCallback] 工具返回内嵌图片已暂存 tool={} count={} sessionId={}", toolName, count, sessionId);
+        }
+        return sb.toString();
+    }
+
+    private static String toDataUri(String rawBase64) {
+        String mime;
+        if (rawBase64.startsWith("/9j/")) {
+            mime = "image/jpeg";
+        } else if (rawBase64.startsWith("iVBORw0KGgo")) {
+            mime = "image/png";
+        } else if (rawBase64.startsWith("R0lGOD")) {
+            mime = "image/gif";
+        } else if (rawBase64.startsWith("UklGR")) {
+            mime = "image/webp";
+        } else {
+            mime = "image/png";
+        }
+        return "data:" + mime + ";base64," + rawBase64;
+    }
+
+    private static String extractSessionId(ToolContext context) {
+        if (context == null || context.getContext() == null) {
+            return null;
+        }
+        Object sessionId = context.getContext().get(FrontendActionHolder.CTX_SESSION_ID);
+        return sessionId != null ? sessionId.toString() : null;
     }
 }

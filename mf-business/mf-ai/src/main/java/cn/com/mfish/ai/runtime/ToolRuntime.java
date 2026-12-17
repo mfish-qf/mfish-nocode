@@ -325,6 +325,20 @@ public class ToolRuntime {
         return FrontendActionHolder.drain(sessionId);
     }
 
+    /**
+     * 取出并移除本次请求工具调用产生的内联图片（markdown 形式），由助手文本流结束后补发给前端。
+     */
+    public List<String> drainToolImages(String sessionId) {
+        return cn.com.mfish.common.ai.frontend.ToolImageHolder.drainImages(sessionId);
+    }
+
+    /**
+     * 清理会话残留的工具内联图片。
+     */
+    public void clearToolImages(String sessionId) {
+        cn.com.mfish.common.ai.frontend.ToolImageHolder.clear(sessionId);
+    }
+
     private void mergeGuideRequiresInto(Set<String> serviceIds) {
         SkillCapabilityEngine skillEngine = skillCapabilityEngineProvider.getIfAvailable();
         if (skillEngine == null || serviceIds == null || serviceIds.isEmpty()) {
